@@ -1617,6 +1617,11 @@ static int airoha_dev_open(struct net_device *netdev)
 	struct airoha_qdma *qdma = port->qdma;
 	u32 pse_port = FE_PSE_PORT_PPE1;
 
+	if (port->id == AIROHA_GDM2_IDX && airhoa_is_lan_gdm_dev(dev)) {
+		/* GDM2 cab be used just as wan */
+		return -EBUSY;
+	}
+
 	netif_tx_start_all_queues(netdev);
 	err = airoha_set_vip_for_gdm_port(port, true);
 	if (err)
@@ -1757,29 +1762,87 @@ static int airhoha_enable_gdm2_loopback(struct airoha_gdm_dev *dev)
 	return 0;
 }
 
+static void airhoha_disable_gdm2_loopback(struct airoha_gdm_dev *dev)
+{
+	struct airoha_gdm_port *port = dev->port;
+	struct airoha_eth *eth = port->qdma->eth;
+	u32 pse_port, len;
+
+	airoha_set_gdm_port_fwd_cfg(eth, REG_GDM_FWD_CFG(AIROHA_GDM2_IDX),
+				    FE_PSE_PORT_DROP);
+	airoha_fe_clear(eth, REG_GDM_LPBK_CFG(AIROHA_GDM2_IDX),
+			LPBK_CHAN_MASK | LPBK_MODE_MASK | LPBK_EN_MASK);
+	pse_port = airoha_ppe_is_enabled(eth, 1) ? FE_PSE_PORT_PPE2
+						 : FE_PSE_PORT_PPE1;
+	airoha_set_gdm_port_fwd_cfg(eth, REG_GDM_FWD_CFG(AIROHA_GDM2_IDX),
+				    pse_port);
+
+	len = ETH_HLEN + dev->dev->mtu + ETH_FCS_LEN;
+	airoha_fe_rmw(eth, REG_GDM_LEN_CFG(AIROHA_GDM2_IDX),
+		      GDM_LONG_LEN_MASK, FIELD_PREP(GDM_LONG_LEN_MASK, len));
+
+	airoha_fe_rmw(eth, REG_FE_WAN_PORT, WAN0_MASK,
+		      FIELD_PREP(WAN0_MASK, AIROHA_GDM2_IDX));
+
+	airoha_fe_wr(eth, REG_SRC_PORT_FC_MAP6, FC_MAP6_DEF_VALUE);
+}
+
+static struct airoha_gdm_dev *
+airhoa_get_wan_gdm_dev(struct airoha_eth *eth)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
+		struct airoha_gdm_port *port = eth->ports[i];
+		int j;
+
+		if (!port)
+			continue;
+
+		for (j = 0; j < ARRAY_SIZE(port->devs); j++) {
+			struct airoha_gdm_dev *dev = port->devs[j];
+
+			if (!dev)
+				continue;
+
+			if (airhoa_is_lan_gdm_dev(dev))
+				continue;
+
+			return dev;
+		}
+	}
+
+	return NULL;
+}
+
 static int airoha_dev_init(struct net_device *netdev)
 {
 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
 	struct airoha_gdm_port *port = dev->port;
 	struct airoha_eth *eth = port->qdma->eth;
 
-	airoha_set_macaddr(dev, netdev->dev_addr);
-
 	switch (port->id) {
+	case AIROHA_GDM2_IDX:
+		/* GDM2 is always used as wan */
+		dev->flags |= PRIV_FLAG_WAN;
+		break;
 	case AIROHA_GDM3_IDX:
 	case AIROHA_GDM4_IDX:
-		/* If GDM2 is active we can't enable loopback */
-		if (!eth->ports[1]) {
+		if (!eth->ports[1] && !airhoa_get_wan_gdm_dev(eth)) {
 			int err;
 
 			err = airhoha_enable_gdm2_loopback(dev);
 			if (err)
 				return err;
+
+			dev->flags |= PRIV_FLAG_WAN;
 		}
 		break;
 	default:
 		break;
 	}
+
+	airoha_set_macaddr(dev, netdev->dev_addr);
 
 	return 0;
 }
@@ -2042,6 +2105,74 @@ error:
 	return NETDEV_TX_OK;
 }
 
+struct airoha_ethool_priv_flags {
+	char name[ETH_GSTRING_LEN];
+	int (*handler)(struct net_device *netdev, u32 flags);
+};
+
+static int airoha_dev_set_wan_flag(struct net_device *netdev, u32 flags)
+{
+	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+	struct airoha_gdm_port *port = dev->port;
+	struct airoha_eth *eth = port->qdma->eth;
+
+	if (!((dev->flags ^ flags) & PRIV_FLAG_WAN))
+		return 0;
+
+	if (flags & PRIV_FLAG_WAN) {
+		struct airoha_gdm_dev *wan_dev;
+
+		/* Verify the wan device is not already configured */
+		wan_dev = airhoa_get_wan_gdm_dev(eth);
+		if (wan_dev && wan_dev != dev)
+			return -EBUSY;
+
+		switch (port->id) {
+		case AIROHA_GDM2_IDX:
+			airhoha_disable_gdm2_loopback(dev);
+			break;
+		case AIROHA_GDM3_IDX:
+		case AIROHA_GDM4_IDX: {
+			int err;
+
+			err = airhoha_enable_gdm2_loopback(dev);
+			if (err)
+				return err;
+			break;
+		}
+		default:
+			return -EOPNOTSUPP;
+		}
+
+		dev->flags |= PRIV_FLAG_WAN;
+		airoha_set_macaddr(dev, netdev->dev_addr);
+	} else {
+		switch (port->id) {
+		case AIROHA_GDM2_IDX:
+			if (netif_running(netdev)) {
+				/* GDM2 cab be used just as wan */
+				return -EBUSY;
+			}
+			break;
+		case AIROHA_GDM3_IDX:
+		case AIROHA_GDM4_IDX:
+			airoha_fe_wr(eth, REG_SRC_PORT_FC_MAP6,
+				     FC_MAP6_DEF_VALUE);
+			break;
+		default:
+			break;
+		}
+		dev->flags &= ~PRIV_FLAG_WAN;
+	}
+
+	return 0;
+}
+
+static const struct airoha_ethool_priv_flags airoha_eth_priv_flags[] = {
+	{ "wan", airoha_dev_set_wan_flag },
+};
+#define AIROHA_PRIV_FLAGS_STR_LEN	ARRAY_SIZE(airoha_eth_priv_flags)
+
 static void airoha_ethtool_get_drvinfo(struct net_device *netdev,
 				       struct ethtool_drvinfo *info)
 {
@@ -2051,6 +2182,7 @@ static void airoha_ethtool_get_drvinfo(struct net_device *netdev,
 
 	strscpy(info->driver, eth->dev->driver->name, sizeof(info->driver));
 	strscpy(info->bus_info, dev_name(eth->dev), sizeof(info->bus_info));
+	info->n_priv_flags = AIROHA_PRIV_FLAGS_STR_LEN;
 }
 
 static void airoha_ethtool_get_mac_stats(struct net_device *netdev,
@@ -2113,6 +2245,56 @@ airoha_ethtool_get_rmon_stats(struct net_device *netdev,
 			stats->hist_tx[i] = hw_stats->tx_len[i];
 		}
 	} while (u64_stats_fetch_retry(&port->stats.syncp, start));
+}
+
+static int airoha_ethtool_set_priv_flags(struct net_device *netdev, u32 flags)
+{
+	int i;
+
+	for (i = 0; i < AIROHA_PRIV_FLAGS_STR_LEN; i++) {
+		int err;
+
+		if (!airoha_eth_priv_flags[i].handler)
+			continue;
+
+		err = airoha_eth_priv_flags[i].handler(netdev, flags);
+		if (err)
+			return err;
+	}
+
+	return 0;
+}
+
+static u32 airoha_ethtool_get_priv_flags(struct net_device *netdev)
+{
+	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+
+	return dev->flags;
+}
+
+static int airoha_ethtool_get_sset_count(struct net_device *netdev, int sset)
+{
+	switch (sset) {
+	case ETH_SS_PRIV_FLAGS:
+		return AIROHA_PRIV_FLAGS_STR_LEN;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+static void airoha_ethtool_get_strings(struct net_device *netdev,
+				       u32 stringset, u8 *data)
+{
+	int i;
+
+	switch (stringset) {
+	case ETH_SS_PRIV_FLAGS:
+		for (i = 0; i < AIROHA_PRIV_FLAGS_STR_LEN; i++)
+			ethtool_puts(&data, airoha_eth_priv_flags[i].name);
+		break;
+	default:
+		break;
+	}
 }
 
 static int airoha_qdma_set_chan_tx_sched(struct airoha_gdm_port *port,
@@ -2823,6 +3005,10 @@ static const struct ethtool_ops airoha_ethtool_ops = {
 	.get_eth_mac_stats      = airoha_ethtool_get_mac_stats,
 	.get_rmon_stats		= airoha_ethtool_get_rmon_stats,
 	.get_link		= ethtool_op_get_link,
+	.set_priv_flags		= airoha_ethtool_set_priv_flags,
+	.get_priv_flags		= airoha_ethtool_get_priv_flags,
+	.get_sset_count		= airoha_ethtool_get_sset_count,
+	.get_strings		= airoha_ethtool_get_strings,
 };
 
 static int airoha_metadata_dst_alloc(struct airoha_gdm_port *port)
